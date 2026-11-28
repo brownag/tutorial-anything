@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1067,6 +1068,8 @@ def spec_parts(spec) -> tuple:
 
 def probe_tool(name: str, command) -> tuple:
     """Run the version command. Returns (kind, text): kind is missing, found, or unknown."""
+    if command is None and shutil.which(name) is None:
+        return "missing", ""
     shell_command = command or "{} --version".format(shlex.quote(name))
     try:
         proc = subprocess.run(
@@ -1284,13 +1287,19 @@ def resolve_workspace(cwd_arg) -> Path:
     return root.resolve()
 
 
+# Inherited from a hook or another checkout, these would point Git away from ``workspace``.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+
+
 def run_git(args: list, workspace: Path) -> tuple:
     """Run ``git`` in ``workspace``. Returns ``(returncode, stdout, stderr)``."""
     command = ["git", "--no-pager"] + list(args)
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
     try:
         proc = subprocess.run(
             command,
             cwd=str(workspace),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -1395,7 +1404,10 @@ def commit_all(workspace: Path, message: str) -> str:
     code, _, stderr = run_git(["add", "-A", "--", "."], workspace)
     if code != 0:
         raise CliError("git add -A failed: {}".format(stderr))
-    code, _, stderr = run_git(["commit", "--no-verify", "-m", message, "--", "."], workspace)
+    # At the root, ``--`` ``.`` is everything anyway, and Git rejects a pathspec
+    # commit while a resolved merge is in progress.
+    pathspec = ["--", "."] if workspace_prefix(workspace) else []
+    code, _, stderr = run_git(["commit", "--no-verify", "-m", message] + pathspec, workspace)
     if code != 0:
         raise CliError(
             "git commit failed: {}".format(stderr or "nothing to commit or commit rejected")
@@ -1417,14 +1429,6 @@ def reset_hard(workspace: Path, sha: str) -> None:
         raise CliError("git reset --hard {} failed: {}".format(sha[:12], stderr))
 
 
-def git_paths(args: list, workspace: Path) -> set:
-    """NUL-separated path listing from ``git <command> -z <rest>``, workspace-relative."""
-    code, out, stderr = run_git(args[:1] + ["-z"] + args[1:], workspace)
-    if code != 0:
-        raise CliError("git {} failed: {}".format(" ".join(args), stderr))
-    return {path for path in out.split("\0") if path}
-
-
 def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
     """Make the workspace subdirectory match ``sha`` without moving ``HEAD``.
 
@@ -1432,27 +1436,31 @@ def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
     commits and uncommitted changes outside it survive. Tracked files are restored
     and files tracked since ``sha`` are removed; untracked files stay, as with
     ``reset --hard``. The result is committed as a rewind commit limited to the
-    workspace. Returns True when a commit was made.
+    workspace. If that commit fails, the workspace is put back to ``HEAD``.
+    Returns True when a commit was made.
     """
-    wanted = git_paths(["ls-tree", "-r", "--name-only", sha, "--", "."], workspace)
-    if wanted:
-        code, _, stderr = run_git(["checkout", sha, "--", "."], workspace)
-        if code != 0:
-            raise CliError("git checkout {} -- . failed: {}".format(sha[:12], stderr))
-    extra = sorted(git_paths(["ls-files", "--", "."], workspace) - wanted)
-    if extra:
-        code, _, stderr = run_git(
-            ["--literal-pathspecs", "rm", "-q", "-f", "--"] + extra, workspace
-        )
-        if code != 0:
-            raise CliError("git rm failed: {}".format(stderr))
+    code, _, stderr = run_git(
+        ["restore", "--source={}".format(sha), "--staged", "--worktree", "--", "."], workspace
+    )
+    if code != 0:
+        raise CliError("git restore --source={} failed: {}".format(sha[:12], stderr))
     code, _, _ = run_git(["diff", "--cached", "--quiet", "HEAD", "--", "."], workspace)
     if code == 0:
         return False
     message = "tutorial(rewind): restore {} to {}".format(prefix.rstrip("/"), sha[:12])
     code, _, stderr = run_git(["commit", "--no-verify", "-q", "-m", message, "--", "."], workspace)
     if code != 0:
-        raise CliError("git commit of the rewind failed: {}".format(stderr))
+        back, _, back_err = run_git(
+            ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."], workspace
+        )
+        outcome = (
+            "the workspace was put back to HEAD; fix the commit problem and retry"
+            if back == 0
+            else "restoring HEAD also failed ({}); the rewound files are staged - review "
+            "them with `git status`, then commit or `git restore --source=HEAD "
+            "--staged --worktree -- .`".format(back_err)
+        )
+        raise CliError("git commit of the rewind failed: {}\n  {}".format(stderr, outcome))
     return True
 
 
@@ -2165,11 +2173,12 @@ def draft_node(lines, kinds, fences, start, end, n, previous, title, line_no):
                 cmd_text = "\n".join(
                     row[2:] if row.startswith("$ ") else row for row in body
                 )
-                if target_os:
-                    if cmd_text:
-                        variants.setdefault(target_os, []).append(cmd_text)
-                else:
+                if not target_os:
                     commands.append(cmd_text)
+                    for os_cmds in variants.values():
+                        os_cmds.append(cmd_text)
+                elif cmd_text:
+                    variants.setdefault(target_os, list(commands)).append(cmd_text)
             else:
                 kinds_seen.append("mutate")
             continue
@@ -2249,9 +2258,8 @@ def build_draft(lines, stem):
             lines, kinds, fences, line_index + 1, end, index + 1, previous, heading, line_index + 1
         )
         nodes.append(node)
+        # OS-specific blocks stay out: their tools are not needed everywhere.
         all_commands.extend(node.get("commands", []))
-        for variant in (node.get("variants") or {}).values():
-            all_commands.extend(variant.get("commands", []))
         previous = node["id"]
     document = {"title": title_hint or stem, "nodes": nodes}
     detected_tools = detect_draft_tools(all_commands)
@@ -2346,6 +2354,8 @@ def cmd_scaffold(args, state_path: Path, workspace: Path) -> int:
     target = dest / name
     if target.is_symlink():
         raise CliError("{} is a symlink; remove it or pass a different name".format(target))
+    if target.exists() and not target.is_dir():
+        raise CliError("{} is not a directory; remove it or pass a different name".format(target))
     if target.exists() and not args.force:
         raise CliError(
             "{} already exists; pass --force to replace it".format(target)
@@ -2371,25 +2381,27 @@ def cmd_scaffold(args, state_path: Path, workspace: Path) -> int:
             text = text.replace(key, value)
         (build / "SKILL.md").write_text(text, encoding="utf-8")
         old = None
-        try:
-            if target.exists():
-                old = Path(tempfile.mkdtemp(prefix=".{}.old-".format(name), dir=str(dest)))
-                old.rmdir()
+        if target.exists():
+            old = Path(tempfile.mkdtemp(prefix=".{}.old-".format(name), dir=str(dest)))
+            old.rmdir()
+            try:
                 os.rename(str(target), str(old))
-        except OSError as exc:
-            raise CliError("could not move aside existing {}: {}".format(target, exc))
+            except OSError as exc:
+                raise CliError("could not move aside existing {}: {}".format(target, exc))
         try:
             os.rename(str(build), str(target))
-        except OSError as exc:
-            if old is None:
-                raise CliError("could not place {}: {}".format(target, exc))
-            try:
-                os.rename(str(old), str(target))
-            except OSError as back:
-                raise CliError(
-                    "could not replace {} ({}); previous copy left at {} ({})".format(
-                        target, exc, old, back))
-            raise CliError("could not replace {}: {}; previous copy restored".format(target, exc))
+        except BaseException as exc:  # includes Ctrl-C between the two renames
+            if old is not None and not target.exists():
+                try:
+                    os.rename(str(old), str(target))
+                except OSError as back:
+                    raise CliError(
+                        "could not replace {} ({}); previous copy left at {} ({})".format(
+                            target, exc or exc.__class__.__name__, old, back))
+            if not isinstance(exc, OSError):
+                raise
+            raise CliError("could not place {}: {}{}".format(
+                target, exc, "; previous copy restored" if old is not None else ""))
         if old is not None:
             shutil.rmtree(str(old), ignore_errors=True)
     except BaseException:
@@ -2662,6 +2674,15 @@ def _emit_next_node(
     say(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+def unmet_dependencies(state: dict, nid: str) -> list:
+    """Dependencies of ``nid`` that are neither completed nor skipped."""
+    parents, _ = relation_maps(state)
+    index = node_index(state)
+    return [
+        dep for dep in parents[nid] if index[dep].get("status") not in ("completed", "skipped")
+    ]
+
+
 def cmd_next(args, state_path: Path, workspace: Path) -> int:
     """Advance the active pointer, refusing to guess at branch points."""
     state = load_validated_state(state_path)
@@ -2677,13 +2698,8 @@ def cmd_next(args, state_path: Path, workspace: Path) -> int:
                     args.node_id, node.get("status"), args.node_id
                 )
             )
-        parents, _ = relation_maps(state)
         index = node_index(state)
-        unmet = [
-            dep
-            for dep in parents[args.node_id]
-            if index[dep].get("status") not in ("completed", "skipped")
-        ]
+        unmet = unmet_dependencies(state, args.node_id)
         if unmet:
             raise CliError(
                 "node '{}' is not ready; unmet dependencies: {}. Use "
@@ -2699,7 +2715,11 @@ def cmd_next(args, state_path: Path, workspace: Path) -> int:
 
     active = state.get("active_node_id")
     index = node_index(state)
-    if active and index.get(active, {}).get("status") == "pending":
+    if (
+        active
+        and index.get(active, {}).get("status") == "pending"
+        and not unmet_dependencies(state, active)
+    ):
         check_risk(state, active, quiet=as_json)
         _emit_next_node(state, index, active, workspace, as_json)
         return EXIT_OK
@@ -2767,13 +2787,7 @@ def cmd_complete(args, state_path: Path, workspace: Path) -> int:
                 nid, short(node.get("commit_sha")) or "none"
             )
         )
-    parents, _ = relation_maps(state)
-    index = node_index(state)
-    unmet = [
-        dep
-        for dep in parents[nid]
-        if index[dep].get("status") not in ("completed", "skipped")
-    ]
+    unmet = unmet_dependencies(state, nid)
     if unmet:
         raise CliError(
             "'{}' has unmet dependencies: {}. Complete them or run "
@@ -2791,9 +2805,12 @@ def cmd_complete(args, state_path: Path, workspace: Path) -> int:
 
     if not args.no_verify:
         passed, lines = run_verification(node, workspace, args.yes)
-        if not as_json:
-            for line in lines:
+        for line in lines:
+            # JSON mode keeps stdout clean but still explains a failed gate.
+            if not as_json:
                 say("  {}".format(line))
+            elif not passed:
+                err("  {}".format(line))
         if not passed:
             if state.get("mode") == "hands-off":
                 err(
@@ -3391,24 +3408,6 @@ def render_report(state: dict, workspace: Path, out: Path) -> str:
         ])
         if missing:
             lines.append("- missing: {}".format(", ".join(missing)))
-        requires = state.get("requires")
-        if isinstance(requires, dict):
-            _, rows, _ = run_checks(requires)
-            if rows:
-                lines.extend([
-                    "",
-                    "| Check | Status | Found | Need |",
-                    "|---|---|---|---|",
-                ])
-                for row in rows:
-                    lines.append(
-                        "| {} | {} | {} | {} |".format(
-                            _md_cell(row.get("name", "")),
-                            _md_cell(row.get("status", "")),
-                            _md_cell(row.get("found", "")),
-                            _md_cell(row.get("need", "")),
-                        )
-                    )
         lines.append("")
 
     index = node_index(state)
@@ -3461,8 +3460,13 @@ def render_report(state: dict, workspace: Path, out: Path) -> str:
             if full_abs in seen_visuals:
                 continue
             seen_visuals.add(full_abs)
-            rel_posix = os.path.relpath(full_abs, out_abs).replace(os.sep, "/")
-            visual_embeds.append("![{}]({})".format(artifact, rel_posix))
+            try:
+                rel_posix = os.path.relpath(full_abs, out_abs).replace(os.sep, "/")
+            except ValueError:  # different Windows drive: no relative link exists
+                warn("report: skipped {} (not on the drive of {})".format(artifact, out_abs))
+                continue
+            alt = artifact.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+            visual_embeds.append("![{}]({})".format(alt, urllib.parse.quote(rel_posix)))
     if visual_embeds:
         lines.extend(["## Visual Artifacts", ""])
         lines.extend(visual_embeds)
@@ -3542,7 +3546,8 @@ def cmd_export(args, state_path: Path, workspace: Path) -> int:
     if corrected is not None:
         for _, record in records:
             original = record.get("original", "")
-            if original and original in corrected:
+            # More than one match could be another OS's block: leave it for a person.
+            if original and corrected.count(original) == 1:
                 corrected = corrected.replace(original, record.get("replacement", ""), 1)
             else:
                 not_applied.append(record)

@@ -95,7 +95,7 @@ Persistence modes:
 | Problem | Cause and fix |
 |---|---|
 | `no state file at ./.tutorial-dag.json` | Run command from workspace root, or pass `--file`. |
-| Tutorial runs in a subdirectory of a larger repository | Pass `--cwd <subdir>` (or run from it). Checkpoints and dirty checks cover only that subdirectory. `--git-rollback hard` restores only the subdirectory to the checkpoint and commits that as `tutorial(rewind): restore <subdir> to <sha>`, so `HEAD` and work outside it are kept. `--git-rollback branch` still switches the whole repository. |
+| Tutorial runs in a subdirectory of a larger repository | Pass `--cwd <subdir>` (or run from it). Checkpoints and dirty checks cover only that subdirectory. `--git-rollback hard` restores only the subdirectory to the checkpoint and commits that as `tutorial(rewind): restore <subdir> to <sha>`, on top of `HEAD`. `HEAD` moves forward to that commit; earlier commits and work outside the subdirectory are kept. `--git-rollback branch` still switches the whole repository. |
 | Git tracks `.tutorial-dag.json` | Re-run `init` or append `.tutorial-dag.json` to `.git/info/exclude`. |
 | `branch point: 2 nodes are ready` | Multiple paths open. Select one with `next <id>`. |
 | `refusing to jump over unmet ancestors` | Complete earlier nodes, or pass `--skip-ancestors` if already satisfied. |

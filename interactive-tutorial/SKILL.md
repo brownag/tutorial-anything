@@ -139,7 +139,7 @@ python3 "$SKILL_DIR/scripts/dag_manager.py" complete --commit
 - For a step that prompts for input, follow the `feed answers:` or `a person must run this step` hint that `next` prints. Command checks get no stdin unless the check sets `stdin`.
 - If a check fails, fix your work first. Do not bypass checks by editing the state file.
 - If the tutorial itself is wrong (a declared command is broken/outdated, it contradicts itself, or the tool changed), not your work, record the fix: `deviate [<id>] (--command N | --check) --to "<cmd>" --reason "<why the tutorial is wrong>"`, then `verify` again. Use `deviate` only for a stale tutorial. Never invent behavior to make a stale check pass.
-- Run `export` at the end of the session. It writes `.tutorial-export/report.md`, `.tutorial-export/deviations.md`, and, for a local source with at least one deviation, `tutorial.corrected.md`.
+- Run `export` at the end of the session. It writes `.tutorial-export/report.md`, `.tutorial-export/deviations.md`, and, for a readable local source with at least one deviation, `tutorial.corrected.md`.
 
 ### Services
 
@@ -181,11 +181,11 @@ Use `--skip-ancestors` only if the prerequisites are already satisfied in the en
 
 - Rollback targets the nearest completed parent commit.
 - `--git-rollback branch|hard` refuses (exit 1, nothing changed) when the rollback would discard the checkpoint of a completed node outside the target and its descendants, such as a sibling branch completed later. Rewind to a common ancestor instead.
-- `--git-rollback hard` deletes uncommitted workspace changes and requires `--force` when the workspace has any.
+- `--git-rollback hard` refuses a dirty workspace (tracked or untracked changes) unless you pass `--force`. `--force` lets the rewind proceed; it discards uncommitted changes to tracked files, while untracked files stay.
 - Confirm with the user before rolling back completed `mutate` or `execute` nodes, and before `--undo` on `system` scope.
 - `--undo` requires `--reset-descendants`, otherwise exit 2. Without `--undo`, rewound nodes with non-repo `side_effects` are listed and recorded as `residue`.
 - `residue clear [<node_id> | --all]` removes residue entries once handled.
-- Risk tiers in `status` are `low` (workspace-only), `elev` (`elevated`, non-repo `side_effects` such as `user`/`system`/`remote`), and `HIGH` (`high`, matches high-risk commands or declared `risk: "high"`). Only `high` gates `hands-off` mode (`low` and `elev` are never blocked). `next`, `jump`, and `verify` print `risk: high (<labels>)` for a high-risk node. In `hands-off` mode, `next`, `jump`, `verify`, `complete`, and `service start` refuse it until approved.
+- Risk tiers in `status` are `low` (workspace-only), `elev` (`elevated`, non-repo `side_effects` such as `user`/`system`/`remote`), and `HIGH` (`high`, matches high-risk commands or declared `risk: "high"`). Only `high` gates `hands-off` mode (`low` and `elev` are never blocked). `next`, `jump`, and `verify` print `risk: high (<labels>)` for a high-risk node (text output only; `--json` omits it, and the gate still applies). In `hands-off` mode, `next`, `jump`, `verify`, `complete`, and `service start` refuse it until approved.
 - Run `approve <node_id>` only after the user says yes to that node's listed risk labels. Never approve on your own.
 - In `hands-off` mode, `complete` also refuses an unapproved high-risk node, and a node with deviations until `approve <node_id>` covers them. Ask the user first; the approval covers the recorded deviations.
 

@@ -30,6 +30,13 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 CLI = SKILL_DIR / "scripts" / "dag_manager.py"
 EXAMPLE_DAG = SKILL_DIR / "examples" / "expected-dag.json"
 STATE_NAME = ".tutorial-dag.json"
+posix_only = unittest.skipIf(os.name == "nt", "services require a POSIX system")
+
+
+def py_command(code: str) -> str:
+    """Shell command running ``code`` with this interpreter, quoted for the host shell."""
+    argv = [sys.executable, "-c", code]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else " ".join(map(shlex.quote, argv))
 
 # Minimal CLI so example nodes 2-scaffold and 3-smoke can actually verify.
 CLI_SOURCE = '''"""Command dispatch for the todo CLI."""
@@ -970,11 +977,11 @@ class DagManagerTest(unittest.TestCase):
         self.assertIn("approve {}".format(root), output)
 
     def _risky_check(self):
-        """A command check that is high risk (sudo) and leaves a marker when run."""
-        return {"type": "command", "command": "sudo -n true 2>/dev/null; touch ran.marker"}
+        """A command check that leaves a marker when run; pair it with ``risk="high"``."""
+        return {"type": "command", "command": py_command("open('ran.marker', 'w').close()")}
 
     def test_hands_off_verify_refuses_unapproved_high_risk(self):
-        root = self._root_with("hands-off", verification=self._risky_check())
+        root = self._root_with("hands-off", verification=self._risky_check(), risk="high")
         code, output = self.cli("verify", root)
         self.assertEqual(code, 1, output)
         self.assertIn("approve {}".format(root), output)
@@ -996,9 +1003,9 @@ class DagManagerTest(unittest.TestCase):
         self.assertEqual(self.state()["active_node_id"], root)
 
     def test_assisted_verify_runs_high_risk_with_notice(self):
-        root = self._root_with("assisted", verification=self._risky_check())
+        root = self._root_with("assisted", verification=self._risky_check(), risk="high")
         code, output = self.cli("verify", root)
-        self.assertIn("risk: high (sudo)", output)
+        self.assertIn("risk: high (", output)
         self.assertTrue((self.workspace / "ran.marker").exists())
 
     def _free_port(self):
@@ -1017,6 +1024,7 @@ class DagManagerTest(unittest.TestCase):
             shlex.quote(sys.executable), port
         )
 
+    @posix_only
     def test_service_start_ready_then_stop_round_trip(self):
         port = self._free_port()
         node_id = self._service_root(
@@ -1037,6 +1045,7 @@ class DagManagerTest(unittest.TestCase):
             socket.create_connection(("127.0.0.1", port), timeout=2).close()
         self.assertFalse(json.loads(self.cli("status", "--json")[1]).get("services"))
 
+    @posix_only
     def test_service_start_refuses_a_running_service(self):
         port = self._free_port()
         node_id = self._service_root(
@@ -1048,6 +1057,7 @@ class DagManagerTest(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("already running", output)
 
+    @posix_only
     def test_ready_timeout_stops_the_process_and_drops_the_record(self):
         node_id = self._service_root(
             "echo never-ready; sleep 30",
@@ -1064,6 +1074,7 @@ class DagManagerTest(unittest.TestCase):
         self.assertIn("never-ready", output)
         self.assertFalse(json.loads(self.cli("status", "--json")[1]).get("services"))
 
+    @posix_only
     def test_stop_of_an_already_dead_process_is_not_an_error(self):
         node_id = self._service_root(
             "true", {"type": "port_listening", "port": self._free_port()}
@@ -1285,6 +1296,45 @@ class DagManagerTest(unittest.TestCase):
         code, output = self.cli("validate")
         self.assertEqual(code, 1, output)
 
+    def test_commit_checkpoint_finishes_a_resolved_merge_at_root(self):
+        root = self._root_with("assisted")
+        self.write("f.txt", "base\n")
+        self.git("add", "f.txt")
+        self.git("commit", "-q", "-m", "f")
+        self.git("checkout", "-q", "-b", "side")
+        self.write("f.txt", "side\n")
+        self.git("commit", "-q", "-am", "side")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "main\n")
+        self.git("commit", "-q", "-am", "main")
+        self.git("merge", "-q", "side", check=False)
+        self.write("f.txt", "resolved\n")
+        self.git("add", "f.txt")
+        self.cli("complete", root, "--commit", "--no-verify", check=0)
+        self.assertEqual(2, len(self.git("log", "-1", "--format=%P").split()))
+
+    def test_implicit_next_skips_an_active_node_that_is_not_ready(self):
+        self.seed_repo()
+        state = self.seed_state()
+        child = next(n for n in state["nodes"] if n["dependencies"])
+        state["active_node_id"] = child["id"]
+        self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        code, output = self.cli("next")
+        self.assertNotIn("active -> {}".format(child["id"]), output)
+        self.assertNotEqual(child["id"], self.state().get("active_node_id"))
+
+    def test_complete_json_reports_a_failed_gate_on_stderr(self):
+        root = self._root_with("assisted", verification={"type": "confirm", "prompt": "ready?"})
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "complete", root, "--json"], cwd=str(self.workspace),
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, universal_newlines=True,
+        )
+        self.assertEqual(1, proc.returncode)
+        self.assertEqual("", proc.stdout)
+        self.assertIn("ready?", proc.stderr)
+        self.assertEqual("pending", self.node(root)["status"])
+
     # -- export (C-G8, 6.1) ----------------------------------------------
 
     def _export_node(self, source_doc, commands=None):
@@ -1293,6 +1343,29 @@ class DagManagerTest(unittest.TestCase):
         state["source_doc"] = source_doc
         self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
         return nid
+
+    def test_export_leaves_an_ambiguous_original_unapplied(self):
+        source = self.workspace / "tutorial.md"
+        source.write_text("Linux: echo setup\nmacOS: echo setup\n", encoding="utf-8")
+        nid = self._export_node(str(source), commands=["echo setup"])
+        self.cli("deviate", nid, "--command", "0", "--to", "echo fixed",
+                 "--reason", "renamed", check=0)
+        self.cli("export", check=0)
+        out = self.workspace / ".tutorial-export"
+        corrected = (out / "tutorial.corrected.md").read_text(encoding="utf-8")
+        self.assertEqual(source.read_text(encoding="utf-8"), corrected)
+        self.assertIn("## Not applied", (out / "deviations.md").read_text(encoding="utf-8"))
+
+    def test_export_report_encodes_image_paths(self):
+        nid = self._export_node("t.md")
+        (self.workspace / "docs").mkdir()
+        (self.workspace / "docs" / "arch [v2].png").write_bytes(b"png")
+        state = self.state()
+        self.node(nid, state)["artifacts"] = ["docs/arch [v2].png"]
+        self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        self.cli("export", check=0)
+        report = (self.workspace / ".tutorial-export" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("![docs/arch \\[v2\\].png](../docs/arch%20%5Bv2%5D.png)", report)
 
     def test_export_writes_corrected_tutorial_and_report(self):
         source = self.workspace / "tutorial.md"
@@ -1518,7 +1591,7 @@ class DagManagerTest(unittest.TestCase):
         nid = self._export_node("https://example.invalid/t.md", commands=["echo old"])
         state = self.state()
         state["requires"] = {
-            "tools": {"python3": ">=3.0", "zz-missing-tool-9": "*"},
+            "tools": {"git": ">=2.0", "zz-missing-tool-9": "*"},
             "os": ["linux", "darwin", "windows"],
         }
         state["residue"] = [
@@ -1542,9 +1615,7 @@ class DagManagerTest(unittest.TestCase):
         preflight_section = report.split("## Preflight", 1)[1].split("## Nodes", 1)[0]
         self.assertIn("status: failed", preflight_section)
         self.assertIn("missing: zz-missing-tool-9", preflight_section)
-        self.assertIn("| python3 | ok |", preflight_section)
-        self.assertIn("| zz-missing-tool-9 | missing |", preflight_section)
-        self.assertIn("| os | ok |", preflight_section)
+        self.assertNotIn("|", preflight_section, "export must not re-run probes")
 
         nodes_section = report.split("## Nodes", 1)[1].split("## Deviations", 1)[0]
         self.assertIn("| {} |".format(nid), nodes_section)
@@ -1605,7 +1676,7 @@ class DagManagerTest(unittest.TestCase):
 
         state = self.state()
         state["requires"] = {
-            "tools": {"python3": ">=3.0"},
+            "tools": {"git": ">=2.0"},
             "os": [expected_os],
         }
         self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -1615,11 +1686,11 @@ class DagManagerTest(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(expected_os, data["os"])
         self.assertEqual([], data["missing"])
-        self.assertEqual(["python3", "os"], [row["name"] for row in data["checks"]])
+        self.assertEqual(["git", "os"], [row["name"] for row in data["checks"]])
         self.assertTrue(all(row["ok"] for row in data["checks"]))
 
         state["requires"] = {
-            "tools": {"python3": ">=3.0", "zz-missing-tool-9": "*"},
+            "tools": {"git": ">=2.0", "zz-missing-tool-9": "*"},
             "os": [expected_os],
         }
         self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -1938,7 +2009,7 @@ class PreflightTest(unittest.TestCase):
         row = self.dm.check_tool("zz-missing-tool-9", "*")
         self.assertEqual("missing", row["status"])
         self.assertFalse(row["ok"])
-        row = self.dm.check_tool("quiet", {"min": "1.0", "version_command": "true"})
+        row = self.dm.check_tool("quiet", {"min": "1.0", "version_command": "exit 0"})
         self.assertEqual("unknown-version", row["status"])
         self.assertFalse(row["ok"])
 
@@ -2243,7 +2314,8 @@ class DraftTest(unittest.TestCase):
                 "windows": {"commands": ["winget install example"]},
             },
         )
-        self.assertEqual(doc["requires"], {"tools": {"curl": "*", "git": "*"}})
+        # OS-only blocks never become global requirements.
+        self.assertNotIn("requires", doc)
 
         sub_md = (
             "## Setup\n\n"
@@ -2266,8 +2338,8 @@ class DraftTest(unittest.TestCase):
         self.assertEqual(
             sub_node["variants"],
             {
-                "linux": {"commands": ["make linux"]},
-                "darwin": {"commands": ["make darwin"]},
+                "linux": {"commands": ["make linux", "echo ok"]},
+                "darwin": {"commands": ["make darwin", "echo ok"]},
             },
         )
 
@@ -2419,14 +2491,14 @@ class DraftWriteTest(unittest.TestCase):
             "## Install\n\n"
             "On Linux:\n\n```sh\ngit status\n```\n\n"
             "On macOS:\n\n```sh\npython3 --version\n```\n\n"
-            "## Serve\n\n```sh\nuvicorn app:main\n```\n",
+            "## Serve\n\n```sh\ngit init && uvicorn app:main\n```\n",
             encoding="utf-8",
         )
         self.init()
         code, out, err = self.cli("draft", "tutorial.md", "--write")
         self.assertEqual(code, 0, out + err)
         state = self.state()
-        self.assertEqual(state["requires"], {"tools": {"git": "*", "python3": "*"}})
+        self.assertEqual(state["requires"], {"tools": {"git": "*"}})
         self.assertIn("variants", state["nodes"][0])
         self.assertIn("DRAFT: consider a service block", state["nodes"][1]["verification"]["prompt"])
         code, out, err = self.cli("validate")
@@ -2718,11 +2790,25 @@ class ScaffoldTest(unittest.TestCase):
         real.mkdir()
         self.dest.mkdir(parents=True)
         link = self.dest / "demo"
-        os.symlink(str(real), str(link), target_is_directory=True)
+        try:
+            os.symlink(str(real), str(link), target_is_directory=True)
+        except OSError as exc:
+            # Windows without Developer Mode or the symlink privilege.
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("symlink creation not permitted")
+            raise
         code, out = self.scaffold("demo", "--force")
         self.assertEqual(code, 1, out)
         self.assertTrue(os.path.islink(str(link)))
         self.assertTrue(real.is_dir())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_regular_file_target_exits_1_and_is_untouched(self):
+        self.dest.mkdir(parents=True)
+        (self.dest / "demo").write_text("mine", encoding="utf-8")
+        code, out = self.scaffold("demo", "--force")
+        self.assertEqual(code, 1, out)
+        self.assertEqual("mine", (self.dest / "demo").read_text(encoding="utf-8"))
         self.assertEqual(self.leftovers(), [])
 
     def test_failed_swap_restores_old_target(self):
@@ -2939,6 +3025,42 @@ class SubdirWorkspaceTest(unittest.TestCase):
         self.assertEqual(1, code, output)
         self.assertIn("--force", output)
 
+    def test_hard_rewind_removes_a_later_file_with_a_leading_space(self):
+        self.cli("next", check=0)
+        self.put("x.txt", "one\n")
+        self.cli("complete", "--commit", check=0)
+        self.cli("next", check=0)
+        self.put("new.txt", "n\n")
+        self.put(" notes.txt", "later\n")
+        self.cli("complete", "--commit", check=0)
+        self.cli("jump", "2-two", "--reset-descendants", "--git-rollback", "hard", check=0)
+        self.assertFalse((self.workspace / " notes.txt").exists())
+        self.assertFalse((self.workspace / "new.txt").exists())
+
+    def test_failed_rewind_commit_puts_the_workspace_back(self):
+        self.complete_one_and_two()
+        before = self.git("rev-parse", "HEAD")
+        self.git("config", "commit.gpgsign", "true")
+        self.git("config", "gpg.program", "false")
+        code, output = self.cli("jump", "2-two", "--reset-descendants", "--git-rollback", "hard")
+        self.assertNotEqual(0, code, output)
+        self.assertIn("put back to HEAD", output)
+        self.assertEqual(before, self.git("rev-parse", "HEAD"))
+        self.assertEqual("", self.git("status", "--porcelain", "--", "sandbox"))
+        self.assertTrue((self.workspace / "new.txt").is_file())
+
+    def test_inherited_git_dir_does_not_redirect_checkpoints(self):
+        other = self.repo / "elsewhere"
+        other.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=other)
+        self.env["GIT_DIR"] = str(other / ".git")
+        self.env["GIT_WORK_TREE"] = str(other)
+        self.cli("next", check=0)
+        self.put("x.txt", "one\n")
+        self.cli("complete", "--commit", check=0)
+        del self.env["GIT_DIR"], self.env["GIT_WORK_TREE"]
+        self.assertEqual(["sandbox/x.txt"], self.committed_paths())
+
     def test_hard_rewind_restores_workspace_and_keeps_outside_work(self):
         one, two = self.complete_one_and_two()
         self.put("notes.txt", "important\nuser WIP\n", base=self.repo)
@@ -3148,7 +3270,7 @@ class PlatformVariantsTest(unittest.TestCase):
                 "linux": {
                     "commands": ["echo linux-only-cmd"],
                     "verification": {"type": "command", "command": "echo linux-ok"},
-                    "undo": ["printf linux > undone.txt"],
+                    "undo": [py_command("open('undone.txt', 'w').write('linux')")],
                 }
             },
         )
