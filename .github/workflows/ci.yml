@@ -36,12 +36,6 @@ jobs:
           git --version
           make --version | head -1
 
-      # TEMPORARY diagnostic: does http.server's reverse-DNS lookup stall before listen()?
-      - name: Time getfqdn (macOS diagnostic)
-        if: runner.os == 'macOS'
-        run: |
-          python3 -c "import socket,time; t=time.time(); n=socket.getfqdn('127.0.0.1'); print('getfqdn(127.0.0.1) = %r in %.2fs' % (n, time.time()-t))"
-
       - name: Lint
         run: make lint
 

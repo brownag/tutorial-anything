@@ -30,6 +30,11 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 CLI = SKILL_DIR / "scripts" / "dag_manager.py"
 EXAMPLE_DAG = SKILL_DIR / "examples" / "expected-dag.json"
 STATE_NAME = ".tutorial-dag.json"
+# ``python -m http.server`` without its reverse-DNS lookup of the bind address.
+NO_DNS_HTTP_SERVER = (
+    "import runpy, socket, sys; socket.getfqdn = lambda name='': name; "
+    "sys.argv[0] = 'http.server'; runpy.run_module('http.server', run_name='__main__')"
+)
 posix_only = unittest.skipIf(os.name == "nt", "services require a POSIX system")
 
 
@@ -1020,8 +1025,10 @@ class DagManagerTest(unittest.TestCase):
         return node_id
 
     def _http_server_command(self, port):
-        return "{} -m http.server {} --bind 127.0.0.1".format(
-            shlex.quote(sys.executable), port
+        # http.server resolves the bind address before listen(); on macOS runners
+        # that lookup took 35s, past the ready timeout, so skip it.
+        return "{} -c {} {} --bind 127.0.0.1".format(
+            shlex.quote(sys.executable), shlex.quote(NO_DNS_HTTP_SERVER), port
         )
 
     @posix_only
