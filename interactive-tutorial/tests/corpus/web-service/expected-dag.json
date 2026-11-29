@@ -37,7 +37,7 @@
       "artifacts": [],
       "commands": [],
       "service": {
-        "command": "python3 -m http.server {{PORT}} --bind 127.0.0.1 --directory site",
+        "command": "python3 -c \"import runpy, socket, sys; socket.getfqdn = lambda name='': name; sys.argv[0] = 'http.server'; runpy.run_module('http.server', run_name='__main__')\" {{PORT}} --bind 127.0.0.1 --directory site",
         "ready": {"type": "port_listening", "port": "{{PORT}}"},
         "ready_timeout": 30,
         "stop_signal": "TERM"
