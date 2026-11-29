@@ -477,8 +477,10 @@ def validate_document(state: dict) -> tuple:
             "cycle detected involving: {}".format(", ".join(sorted(cycle)))
         )
 
-    warnings = finalize_warnings(state, problems, nodes_warnings + collect_warnings(state))
-    return problems, warnings
+    # Warnings assume a valid document; collecting them on a broken one can crash.
+    if problems:
+        return problems, []
+    return problems, nodes_warnings + collect_warnings(state)
 
 
 def collect_warnings(state: dict) -> list:
@@ -522,11 +524,6 @@ def collect_warnings(state: dict) -> list:
                 )
             )
     return warnings
-
-
-def finalize_warnings(state: dict, problems: list, warnings: list) -> list:
-    """Drop cosmetic warnings once the document is already known to be broken."""
-    return warnings if not problems else []
 
 
 def validate_git_block(git) -> list:
@@ -1288,7 +1285,14 @@ def resolve_workspace(cwd_arg) -> Path:
 
 
 # Inherited from a hook or another checkout, these would point Git away from ``workspace``.
-GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
 
 
 def run_git(args: list, workspace: Path) -> tuple:
@@ -1439,6 +1443,12 @@ def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
     workspace. If that commit fails, the workspace is put back to ``HEAD``.
     Returns True when a commit was made.
     """
+    # ``git restore`` rejects a pathspec that matches nothing: with nothing tracked
+    # under the workspace, either now or at ``sha``, there is nothing to restore.
+    _, tracked_now, _ = run_git(["ls-files", "--", "."], workspace)
+    _, tracked_then, _ = run_git(["ls-tree", "--name-only", sha, "--", "."], workspace)
+    if not tracked_now and not tracked_then:
+        return False
     code, _, stderr = run_git(
         ["restore", "--source={}".format(sha), "--staged", "--worktree", "--", "."], workspace
     )

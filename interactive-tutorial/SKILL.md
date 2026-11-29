@@ -139,7 +139,7 @@ python3 "$SKILL_DIR/scripts/dag_manager.py" complete --commit
 - For a step that prompts for input, follow the `feed answers:` or `a person must run this step` hint that `next` prints. Command checks get no stdin unless the check sets `stdin`.
 - If a check fails, fix your work first. Do not bypass checks by editing the state file.
 - If the tutorial itself is wrong (a declared command is broken/outdated, it contradicts itself, or the tool changed), not your work, record the fix: `deviate [<id>] (--command N | --check) --to "<cmd>" --reason "<why the tutorial is wrong>"`, then `verify` again. Use `deviate` only for a stale tutorial. Never invent behavior to make a stale check pass.
-- Run `export` at the end of the session. It writes `.tutorial-export/report.md`, `.tutorial-export/deviations.md`, and, for a readable local source with at least one deviation, `tutorial.corrected.md`.
+- Run `export` at the end of the session. It writes `.tutorial-export/report.md`, `.tutorial-export/deviations.md`, and, for a readable local source with at least one deviation, `tutorial.corrected.md`. If the workspace is read-only (as with `in-context` persistence), pass `--out <writable dir>`.
 
 ### Services
 
@@ -181,7 +181,7 @@ Use `--skip-ancestors` only if the prerequisites are already satisfied in the en
 
 - Rollback targets the nearest completed parent commit.
 - `--git-rollback branch|hard` refuses (exit 1, nothing changed) when the rollback would discard the checkpoint of a completed node outside the target and its descendants, such as a sibling branch completed later. Rewind to a common ancestor instead.
-- `--git-rollback hard` refuses a dirty workspace (tracked or untracked changes) unless you pass `--force`. `--force` lets the rewind proceed; it discards uncommitted changes to tracked files, while untracked files stay.
+- `--git-rollback hard` refuses a dirty workspace (tracked or untracked changes) unless you pass `--force`. `--force` lets the rewind proceed and discards uncommitted changes to tracked files. Untracked files are kept unless the checkpoint tracks the same path, in which case the checkpoint's version overwrites them. Back up such files before using `--force`.
 - Confirm with the user before rolling back completed `mutate` or `execute` nodes, and before `--undo` on `system` scope.
 - `--undo` requires `--reset-descendants`, otherwise exit 2. Without `--undo`, rewound nodes with non-repo `side_effects` are listed and recorded as `residue`.
 - `residue clear [<node_id> | --all]` removes residue entries once handled.

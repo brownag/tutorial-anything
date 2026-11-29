@@ -3060,13 +3060,30 @@ class SubdirWorkspaceTest(unittest.TestCase):
         other = self.repo / "elsewhere"
         other.mkdir()
         self.git("init", "-q", "-b", "main", cwd=other)
-        self.env["GIT_DIR"] = str(other / ".git")
-        self.env["GIT_WORK_TREE"] = str(other)
+        foreign = {
+            "GIT_DIR": str(other / ".git"),
+            "GIT_WORK_TREE": str(other),
+            "GIT_OBJECT_DIRECTORY": str(other / ".git" / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(other / ".git" / "objects"),
+        }
+        self.env.update(foreign)
         self.cli("next", check=0)
         self.put("x.txt", "one\n")
         self.cli("complete", "--commit", check=0)
-        del self.env["GIT_DIR"], self.env["GIT_WORK_TREE"]
+        for key in foreign:
+            del self.env[key]
+        # Readable without the overrides, so the objects landed in this repository.
         self.assertEqual(["sandbox/x.txt"], self.committed_paths())
+
+    def test_hard_rewind_with_nothing_tracked_in_the_workspace(self):
+        self.cli("next", check=0)
+        self.put("x.txt", "one\n")
+        self.cli("complete", check=0)  # no checkpoint: nothing under sandbox/ is tracked
+        self.cli(
+            "jump", "1-one", "--reset-descendants", "--git-rollback", "hard", "--force",
+            check=0,
+        )
+        self.assertTrue((self.workspace / "x.txt").is_file(), "untracked file must stay")
 
     def test_hard_rewind_restores_workspace_and_keeps_outside_work(self):
         one, two = self.complete_one_and_two()
@@ -3308,6 +3325,14 @@ class PlatformVariantsTest(unittest.TestCase):
             )
             self.assertEqual(0, code, out)
             self.assertEqual("linux", marker.read_text(encoding="utf-8"))
+
+    def test_validate_reports_a_non_string_variant_command(self):
+        node = self._base_node(variants={"linux": {"commands": [3]}})
+        self._write_state([node])
+        with mock.patch("dag_manager.platform.system", return_value="Linux"):
+            code, out = self._run_main("validate")
+        self.assertEqual(1, code, out)
+        self.assertIn("variants", out)
 
     def test_deviate_mutates_active_variant_or_falls_back_to_base(self):
         node = self._base_node(
