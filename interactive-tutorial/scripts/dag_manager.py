@@ -1399,18 +1399,31 @@ def resolve_sha(workspace: Path, ref: str) -> str:
     return out
 
 
+def refuse_during_merge(workspace: Path) -> None:
+    """Fail when a merge is in progress: Git rejects the workspace-limited commit."""
+    code, _, _ = run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], workspace)
+    if code == 0:
+        raise CliError(
+            "a merge is in progress in this repository. Finish it with `git commit` "
+            "(or `git merge --abort`) at the repository root, then retry."
+        )
+
+
 def commit_all(workspace: Path, message: str) -> str:
     """Stage and commit everything under the workspace; return the new ``HEAD`` sha.
 
     Both steps are limited to the workspace path, so files elsewhere in a larger
     repository are never staged or committed.
     """
+    prefix = workspace_prefix(workspace)
+    if prefix:
+        refuse_during_merge(workspace)
     code, _, stderr = run_git(["add", "-A", "--", "."], workspace)
     if code != 0:
         raise CliError("git add -A failed: {}".format(stderr))
     # At the root, ``--`` ``.`` is everything anyway, and Git rejects a pathspec
     # commit while a resolved merge is in progress.
-    pathspec = ["--", "."] if workspace_prefix(workspace) else []
+    pathspec = ["--", "."] if prefix else []
     code, _, stderr = run_git(["commit", "--no-verify", "-m", message] + pathspec, workspace)
     if code != 0:
         raise CliError(
@@ -1443,6 +1456,7 @@ def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
     workspace. If that commit fails, the workspace is put back to ``HEAD``.
     Returns True when a commit was made.
     """
+    refuse_during_merge(workspace)
     # ``git restore`` rejects a pathspec that matches nothing. With nothing under
     # the workspace in the index or at ``sha``, the index already matches ``sha``;
     # the HEAD comparison below still commits any staged deletions.

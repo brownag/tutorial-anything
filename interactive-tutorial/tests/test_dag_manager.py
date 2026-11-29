@@ -1981,7 +1981,7 @@ class InteractiveStepsTest(unittest.TestCase):
         self.assertTrue(passed, lines)
 
     def test_command_check_honours_its_own_timeout(self):
-        slow = {"type": "command", "command": "sleep 3", "timeout": 1}
+        slow = {"type": "command", "command": py_command("import time; time.sleep(3)"), "timeout": 1}
         passed, lines = self.dm.run_verification({"id": "n", "verification": slow}, Path("."), False)
         self.assertFalse(passed)
         self.assertIn("timed out after 1s", "\n".join(lines))
@@ -3056,6 +3056,25 @@ class SubdirWorkspaceTest(unittest.TestCase):
         )
         self.assertNotEqual(before, self.git("rev-parse", "HEAD"))
         self.assertEqual("", self.git("status", "--porcelain", "--", "sandbox"))
+        self.assertEqual("pending", json.loads(
+            (self.workspace / STATE_NAME).read_text(encoding="utf-8"))["nodes"][0]["status"])
+
+    def test_checkpoint_during_a_merge_is_refused_with_guidance(self):
+        self.git("checkout", "-q", "-b", "side")
+        self.put("notes.txt", "side\n", base=self.repo)
+        self.git("commit", "-q", "-am", "side")
+        self.git("checkout", "-q", "main")
+        self.put("notes.txt", "main\n", base=self.repo)
+        self.git("commit", "-q", "-am", "main")
+        subprocess.run(["git", "merge", "-q", "side"], cwd=str(self.repo), env=self.env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.put("notes.txt", "resolved\n", base=self.repo)
+        self.git("add", "notes.txt")
+        self.cli("next", check=0)
+        self.put("x.txt", "one\n")
+        code, output = self.cli("complete", "--commit")
+        self.assertEqual(1, code, output)
+        self.assertIn("merge is in progress", output)
         self.assertEqual("pending", json.loads(
             (self.workspace / STATE_NAME).read_text(encoding="utf-8"))["nodes"][0]["status"])
 

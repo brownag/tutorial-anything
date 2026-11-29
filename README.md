@@ -101,7 +101,7 @@ make test-corpus        # run corpus fixture tests (tests/corpus/)
 make all                # run lint, validate-examples, test-corpus, and test
 ```
 
-CI tests on Ubuntu (Python 3.9 and 3.12) and macOS (Python 3.12). Tests isolate Git by pointing `HOME` and `GIT_CONFIG_GLOBAL` to a temporary directory.
+CI tests on Ubuntu (Python 3.9 and 3.12), macOS (Python 3.12), and Windows (Python 3.12; services are POSIX-only and their tests are skipped there). Tests isolate Git by pointing `HOME` and `GIT_CONFIG_GLOBAL` to a temporary directory.
 
 ## Constraints
 
