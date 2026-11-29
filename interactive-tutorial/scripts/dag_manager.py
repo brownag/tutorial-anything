@@ -1443,17 +1443,17 @@ def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
     workspace. If that commit fails, the workspace is put back to ``HEAD``.
     Returns True when a commit was made.
     """
-    # ``git restore`` rejects a pathspec that matches nothing: with nothing tracked
-    # under the workspace, either now or at ``sha``, there is nothing to restore.
+    # ``git restore`` rejects a pathspec that matches nothing. With nothing under
+    # the workspace in the index or at ``sha``, the index already matches ``sha``;
+    # the HEAD comparison below still commits any staged deletions.
     _, tracked_now, _ = run_git(["ls-files", "--", "."], workspace)
     _, tracked_then, _ = run_git(["ls-tree", "--name-only", sha, "--", "."], workspace)
-    if not tracked_now and not tracked_then:
-        return False
-    code, _, stderr = run_git(
-        ["restore", "--source={}".format(sha), "--staged", "--worktree", "--", "."], workspace
-    )
-    if code != 0:
-        raise CliError("git restore --source={} failed: {}".format(sha[:12], stderr))
+    if tracked_now or tracked_then:
+        code, _, stderr = run_git(
+            ["restore", "--source={}".format(sha), "--staged", "--worktree", "--", "."], workspace
+        )
+        if code != 0:
+            raise CliError("git restore --source={} failed: {}".format(sha[:12], stderr))
     code, _, _ = run_git(["diff", "--cached", "--quiet", "HEAD", "--", "."], workspace)
     if code == 0:
         return False
@@ -1466,9 +1466,9 @@ def restore_workspace(workspace: Path, sha: str, prefix: str) -> bool:
         outcome = (
             "the workspace was put back to HEAD; fix the commit problem and retry"
             if back == 0
-            else "restoring HEAD also failed ({}); the rewound files are staged - review "
-            "them with `git status`, then commit or `git restore --source=HEAD "
-            "--staged --worktree -- .`".format(back_err)
+            else "restoring HEAD also failed ({}); run `git restore --source=HEAD "
+            "--staged --worktree -- .` in the workspace, then retry the jump. The "
+            "DAG is unchanged.".format(back_err)
         )
         raise CliError("git commit of the rewind failed: {}\n  {}".format(stderr, outcome))
     return True

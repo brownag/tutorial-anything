@@ -3044,6 +3044,21 @@ class SubdirWorkspaceTest(unittest.TestCase):
         self.assertFalse((self.workspace / " notes.txt").exists())
         self.assertFalse((self.workspace / "new.txt").exists())
 
+    def test_hard_rewind_commits_staged_deletions_when_the_checkpoint_is_empty(self):
+        self.cli("next", check=0)
+        self.put("x.txt", "one\n")
+        self.cli("complete", "--commit", check=0)  # HEAD now tracks sandbox/x.txt
+        self.git("rm", "-q", "x.txt", cwd=self.workspace)  # checkpoint (init) has none
+        before = self.git("rev-parse", "HEAD")
+        self.cli(
+            "jump", "1-one", "--reset-descendants", "--git-rollback", "hard", "--force",
+            check=0,
+        )
+        self.assertNotEqual(before, self.git("rev-parse", "HEAD"))
+        self.assertEqual("", self.git("status", "--porcelain", "--", "sandbox"))
+        self.assertEqual("pending", json.loads(
+            (self.workspace / STATE_NAME).read_text(encoding="utf-8"))["nodes"][0]["status"])
+
     def test_failed_rewind_commit_puts_the_workspace_back(self):
         self.complete_one_and_two()
         before = self.git("rev-parse", "HEAD")
